@@ -37,7 +37,7 @@ class _ClockDisplayState extends State<ClockDisplay> with SingleTickerProviderSt
     const mono = [FontFeature.tabularFigures()];
 
     final remaining = widget.target?.difference(now);
-    return Column(
+    final column = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         Text.rich(
@@ -58,11 +58,15 @@ class _ClockDisplayState extends State<ClockDisplay> with SingleTickerProviderSt
           ),
       ],
     );
+    // PiP 창은 작으므로 시:분:초.밀리초가 잘리지 않게 창 크기에 맞춰 통째로 줄인다.
+    return widget.compact
+        ? Padding(padding: const EdgeInsets.all(6), child: FittedBox(fit: BoxFit.scaleDown, child: column))
+        : column;
   }
 
   static String _formatRemaining(Duration d) {
     final h = d.inHours, m = d.inMinutes % 60, s = d.inSeconds % 60;
-    final cs = (d.inMilliseconds % 1000) ~/ 10;
-    return '${h > 0 ? '$h:' : ''}${_two(m)}:${_two(s)}.${_two(cs)}';
+    final ms = d.inMilliseconds % 1000;
+    return '${h > 0 ? '$h:' : ''}${_two(m)}:${_two(s)}.${_three(ms)}';
   }
 }

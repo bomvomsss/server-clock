@@ -1,6 +1,7 @@
 import 'package:floating/floating.dart';
 import 'package:flutter/material.dart';
 
+import '../pip/live_activity_service.dart';
 import '../pip/pip_service.dart';
 import '../services/alarm_scheduler.dart';
 import '../services/offset_estimator.dart';
@@ -26,6 +27,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final _urlCtrl = TextEditingController(text: presets.values.first);
   final _pip = PipService();
+  final _liveActivity = LiveActivityService();
   ServerTimeSync? _sync;
   OffsetEstimate? _estimate;
   DateTime? _target;
@@ -46,6 +48,7 @@ class _HomeScreenState extends State<HomeScreen> {
       final est = await sync.sync(onProgress: (e) => setState(() => _estimate = e));
       setState(() => _estimate = est);
       await _pip.enableAutoPip(offsetMs: _deviceOffsetMs(), targetServerTime: _target);
+      await _updateLiveActivity();
     } catch (e) {
       setState(() => _error = '$e');
     } finally {
@@ -78,6 +81,25 @@ class _HomeScreenState extends State<HomeScreen> {
       },
     );
     await _pip.enableAutoPip(offsetMs: _deviceOffsetMs(), targetServerTime: target);
+    await _updateLiveActivity();
+  }
+
+  /// iOS: 잠금화면·다이내믹 아일랜드에도 서버 시계(초 단위)와 남은 시간을 띄운다.
+  /// PiP가 막히거나 꺼져 있어도 이건 계속 보인다.
+  Future<void> _updateLiveActivity() async {
+    final now = _sync?.serverNow();
+    if (now == null || !await _liveActivity.isAvailable()) return;
+    final site = presets.entries
+        .firstWhere((e) => e.value == _urlCtrl.text.trim(),
+            orElse: () => MapEntry(Uri.parse(_sync!.target.toString()).host, ''))
+        .key;
+    await _liveActivity.startOrUpdate(
+      siteName: site,
+      serverNow: now,
+      deviceOffsetMs: _deviceOffsetMs(),
+      uncertaintyMs: _estimate?.uncertaintyMs ?? 0,
+      targetServerTime: _target,
+    );
   }
 
   @override

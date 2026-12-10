@@ -78,7 +78,7 @@ final class PipTimerPlugin: NSObject, AVPictureInPictureSampleBufferPlaybackDele
   private func startRendering() {
     guard timer == nil else { return }
     let t = DispatchSource.makeTimerSource(queue: .main)
-    t.schedule(deadline: .now(), repeating: .milliseconds(33))
+    t.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(2))
     t.setEventHandler { [weak self] in self?.renderFrame() }
     t.resume()
     timer = t
@@ -89,16 +89,22 @@ final class PipTimerPlugin: NSObject, AVPictureInPictureSampleBufferPlaybackDele
     timer = nil
   }
 
-  private func renderFrame() {
-    let serverMs = Date().timeIntervalSince1970 * 1000 + offsetMs
-    let date = Date(timeIntervalSince1970: serverMs / 1000)
+  private let formatter: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "HH:mm:ss.SSS"
-    let main = f.string(from: date)
+    return f
+  }()
+
+  private func renderFrame() {
+    let serverMs = Date().timeIntervalSince1970 * 1000 + offsetMs
+    let main = formatter.string(from: Date(timeIntervalSince1970: serverMs / 1000))
     var sub = ""
     if let target = targetEpochMs, target > serverMs {
       let r = Int(target - serverMs)
-      sub = String(format: "남은 시간 %02d:%02d.%02d", r / 60000, (r / 1000) % 60, (r % 1000) / 10)
+      let h = r / 3_600_000
+      sub = h > 0
+        ? String(format: "남은 시간 %d:%02d:%02d.%03d", h, (r / 60000) % 60, (r / 1000) % 60, r % 1000)
+        : String(format: "남은 시간 %02d:%02d.%03d", (r / 60000) % 60, (r / 1000) % 60, r % 1000)
     }
     guard let buffer = makeSampleBuffer(main: main, sub: sub) else { return }
     if displayLayer.status == .failed { displayLayer.flush() }
@@ -134,7 +140,12 @@ final class PipTimerPlugin: NSObject, AVPictureInPictureSampleBufferPlaybackDele
         .font: UIFont.monospacedDigitSystemFont(ofSize: 40, weight: .medium),
         .foregroundColor: UIColor.systemYellow,
       ]
-      let m = NSAttributedString(string: main, attributes: mainAttrs)
+      // 앱 화면처럼 밀리초(.SSS) 부분만 강조색으로
+      let m = NSMutableAttributedString(string: main, attributes: mainAttrs)
+      if let dot = main.lastIndex(of: ".") {
+        m.addAttribute(.foregroundColor, value: UIColor.systemIndigo,
+                       range: NSRange(dot..<main.endIndex, in: main))
+      }
       let ms = m.size()
       m.draw(at: CGPoint(x: (size.width - ms.width) / 2, y: sub.isEmpty ? (size.height - ms.height) / 2 : 90))
       if !sub.isEmpty {
