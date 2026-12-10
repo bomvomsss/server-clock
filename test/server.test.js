@@ -58,3 +58,8 @@ test('정적 파일 경로 밖으로 나갈 수 없다', async () => {
   assert.notEqual((await get('/..%2fserver.js')).status, 200);
   assert.equal((await get('/')).status, 200);
 });
+
+test('파비콘 요청이 404가 나지 않는다', async () => {
+  assert.equal((await get('/favicon.ico')).status, 200);
+  assert.equal((await get('/favicon.svg')).status, 200);
+});
