@@ -30,7 +30,7 @@
 
     <section class="card display">
       <div class="host" data-host>측정할 사이트를 입력하세요</div>
-      <div class="clock"><span data-hms>--:--:--</span><span class="ms" data-ms>.---</span></div>
+      <div class="clock"><span class="ampm" data-ampm></span><span data-hms>--:--:--</span><span class="ms" data-ms>.---</span></div>
       <div class="countdown" data-countdown></div>
       <div class="progress" id="progress" hidden>
         <div class="progress-track"><div class="progress-bar" id="progress-bar"></div></div>
@@ -40,6 +40,7 @@
       <div class="row center">
         <button id="pip-btn" type="button" class="primary">PiP 창 띄우기</button>
         <button id="resync-btn" type="button">다시 측정</button>
+        <button id="hour-btn" type="button">12시간으로 보기</button>
       </div>
     </section>
 
@@ -84,7 +85,7 @@
   <template id="pip-template">
     <div class="pip">
       <div class="pip-host" data-host></div>
-      <div class="clock"><span data-hms>--:--:--</span><span class="ms" data-ms>.---</span></div>
+      <div class="clock"><span class="ampm" data-ampm></span><span data-hms>--:--:--</span><span class="ms" data-ms>.---</span></div>
       <div class="countdown" data-countdown></div>
     </div>
   </template>
