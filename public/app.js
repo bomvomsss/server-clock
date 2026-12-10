@@ -1,0 +1,518 @@
+// 서버시간 측정기 - 브라우저 쪽
+//
+// 서버시각 = 브라우저 단조시계 + offset
+//   offset = (중계서버 - 브라우저) + (대상서버 - 중계서버)
+// 브라우저 시계는 Date.now() 대신 performance.now()(단조시계)를 쓴다.
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const perfNow = () => performance.timeOrigin + performance.now();
+const pad = (n, w = 2) => String(n).padStart(w, '0');
+
+// ---------- 설정 저장 ----------
+const SETTINGS_KEY = 'server-clock-settings';
+const defaults = {
+  url: '',
+  target: '',
+  offsets: [300, 60, 10],
+  countdownBeep: true,
+  custom: '',
+  volume: 0.6,
+  autoResync: true,
+};
+const settings = { ...defaults, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
+const save = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+
+// ---------- 상태 ----------
+const state = {
+  offset: null, // 서버시각 - perfNow()
+  uncertainty: null,
+  host: '',
+  syncedAt: 0, // perfNow 기준
+  syncing: false,
+  target: null, // 목표 시각 (서버 기준 epoch ms)
+  alarms: [], // { at, label, kind: 'pre'|'tick'|'zero', fired }
+};
+
+const serverNow = () => (state.offset == null ? null : perfNow() + state.offset);
+
+// ---------- 측정 ----------
+async function measureRelayOffset() {
+  let best = null;
+  for (let i = 0; i < 6; i++) {
+    const t0 = perfNow();
+    const res = await fetch('/api/now', { cache: 'no-store' });
+    const { now } = await res.json();
+    const t1 = perfNow();
+    const rtt = t1 - t0;
+    if (!best || rtt < best.rtt) best = { rtt, offset: now - (t0 + t1) / 2 };
+  }
+  return best;
+}
+
+async function sync({ silent = false } = {}) {
+  const url = settings.url.trim();
+  if (!url || state.syncing) return;
+  state.syncing = true;
+  updateButtons();
+  setStatus(silent ? '백그라운드에서 다시 측정 중…' : '측정 중… (최대 10초)');
+  try {
+    const res = await fetch('/api/measure?url=' + encodeURIComponent(url), { cache: 'no-store' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const relay = await measureRelayOffset();
+    state.offset = relay.offset + data.offsetMs;
+    state.uncertainty = data.uncertaintyMs + relay.rtt / 2;
+    state.host = data.host;
+    state.syncedAt = perfNow();
+    const at = new Date(serverNow());
+    setStatus(
+      `오차 ±${Math.round(state.uncertainty)}ms · 샘플 ${data.samplesUsed}/${data.samplesTotal}개 · ` +
+        `왕복 ${Math.round(data.medianRttMs)}ms · ${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())} 측정`,
+    );
+    rebuildAlarms();
+  } catch (e) {
+    setStatus('측정 실패: ' + e.message, true);
+  } finally {
+    state.syncing = false;
+    updateButtons();
+  }
+}
+
+function setStatus(text, isError = false) {
+  const el = $('#status');
+  el.textContent = text;
+  el.classList.toggle('error', isError);
+}
+
+// ---------- 표시 ----------
+function fmtClock(ms) {
+  const d = new Date(ms);
+  return {
+    hms: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
+    ms: '.' + pad(d.getMilliseconds(), 3),
+  };
+}
+
+function fmtDuration(diff) {
+  const a = Math.abs(diff);
+  const h = Math.floor(a / 3600000);
+  const m = Math.floor((a % 3600000) / 60000);
+  const s = Math.floor((a % 60000) / 1000);
+  const ms = Math.floor(a % 1000);
+  return (h ? `${h}:${pad(m)}` : pad(m)) + `:${pad(s)}.${pad(ms, 3)}`;
+}
+
+function pcDiffText(now) {
+  const d = Math.round(now - Date.now());
+  if (Math.abs(d) < 1) return '내 PC 시계와 같음';
+  return `내 PC 시계보다 ${Math.abs(d)}ms ${d > 0 ? '빠름' : '느림'}`;
+}
+
+// 메인 화면과 PiP 창이 같은 data-* 속성을 쓰므로 문서만 바꿔 그린다
+function render(doc) {
+  const now = serverNow();
+  const hostEl = $('[data-host]', doc);
+  const hmsEl = $('[data-hms]', doc);
+  const msEl = $('[data-ms]', doc);
+  const cdEl = $('[data-countdown]', doc);
+  if (now == null) {
+    hostEl.textContent = state.syncing ? '측정 중…' : doc === document ? '측정할 사이트를 입력하세요' : '측정 전';
+    return;
+  }
+  const c = fmtClock(now);
+  hmsEl.textContent = c.hms;
+  msEl.textContent = c.ms;
+  hostEl.textContent = doc === document ? `${state.host} 서버 시각 · ${pcDiffText(now)}` : state.host;
+  if (state.target) {
+    const diff = state.target - now;
+    cdEl.textContent = diff >= 0 ? `목표까지 ${fmtDuration(diff)}` : `목표 +${fmtDuration(diff)} 지남`;
+    cdEl.classList.toggle('past', diff < 0);
+  } else {
+    cdEl.textContent = '';
+  }
+}
+
+function mainLoop() {
+  render(document);
+  requestAnimationFrame(mainLoop);
+}
+
+// ---------- 목표 시각과 알림 목록 ----------
+function computeTarget() {
+  const now = serverNow();
+  if (!settings.target || now == null) return null;
+  const [h, m, s = 0] = settings.target.split(':').map(Number);
+  const d = new Date(now);
+  d.setHours(h, m, s, 0);
+  // 이미 1분 넘게 지난 시각이면 내일로 본다
+  if (d.getTime() < now - 60000) d.setDate(d.getDate() + 1);
+  return d.getTime();
+}
+
+function enabledOffsets() {
+  const custom = settings.custom
+    .split(/[,\s]+/)
+    .map(Number)
+    .filter((n) => Number.isFinite(n) && n > 0);
+  return [...new Set([...settings.offsets, ...custom])].sort((a, b) => b - a);
+}
+
+function offsetLabel(sec) {
+  if (sec >= 60 && sec % 60 === 0) return `${sec / 60}분 전`;
+  if (sec >= 60) return `${Math.floor(sec / 60)}분 ${sec % 60}초 전`;
+  return `${sec}초 전`;
+}
+
+function rebuildAlarms() {
+  state.target = computeTarget();
+  const now = serverNow();
+  const alarms = [];
+  if (state.target) {
+    for (const sec of enabledOffsets()) {
+      alarms.push({ at: state.target - sec * 1000, label: offsetLabel(sec), kind: 'pre' });
+    }
+    if (settings.countdownBeep) {
+      for (let k = 5; k >= 1; k--) alarms.push({ at: state.target - k * 1000, label: `${k}`, kind: 'tick' });
+    }
+    alarms.push({ at: state.target, label: '목표 시각!', kind: 'zero' });
+  }
+  alarms.sort((a, b) => a.at - b.at);
+  for (const a of alarms) a.fired = a.at <= now;
+  state.alarms = alarms;
+  renderAlarmList();
+  scheduleAudio();
+}
+
+function renderAlarmList() {
+  const ul = $('#alarm-list');
+  ul.innerHTML = '';
+  for (const a of state.alarms) {
+    if (a.kind === 'tick') continue;
+    const li = document.createElement('li');
+    li.className = a.fired ? 'done' : '';
+    const c = fmtClock(a.at);
+    li.innerHTML = `<span></span><span>${c.hms}</span>`;
+    li.firstChild.textContent = a.label;
+    ul.appendChild(li);
+  }
+  if (!state.alarms.length) {
+    const li = document.createElement('li');
+    li.textContent = state.offset == null ? '먼저 사이트를 측정하세요' : '목표 시각을 정하면 알림이 예약됩니다';
+    ul.appendChild(li);
+  }
+}
+
+// 백그라운드에서도 동작하도록 워커 타이머로 확인한다 (화면 표시와 PC 알림 담당)
+function checkAlarms() {
+  const now = serverNow();
+  if (now == null) return;
+  let changed = false;
+  for (const a of state.alarms) {
+    if (a.fired || a.at > now) continue;
+    a.fired = true;
+    changed = true;
+    if (now - a.at > 3000) continue; // 오래 전에 지난 것은 조용히 넘김
+    if (a.kind === 'tick') continue;
+    flash();
+    notify(a);
+  }
+  if (changed) renderAlarmList();
+}
+
+function flash() {
+  for (const doc of [document, pip.win?.document].filter(Boolean)) {
+    doc.body.classList.remove('flash');
+    void doc.body.offsetWidth;
+    doc.body.classList.add('flash');
+  }
+}
+
+function notify(alarm) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const t = fmtClock(state.target);
+  new Notification(alarm.kind === 'zero' ? '목표 시각입니다' : `목표 ${alarm.label}`, {
+    body: `${state.host} 서버 기준 ${t.hms}`,
+    silent: true, // 소리는 앱이 직접 정확한 시각에 낸다
+    tag: 'server-clock',
+    renotify: true,
+  });
+}
+
+// ---------- 소리 ----------
+// setTimeout은 백그라운드 탭에서 늦어지므로, 소리는 Web Audio 시간축에 미리 예약해 둔다.
+let audioCtx = null;
+let master = null;
+let scheduled = [];
+const AUDIO_HORIZON_MS = 15 * 60 * 1000;
+
+function ensureAudio() {
+  if (!audioCtx) {
+    audioCtx = new AudioContext();
+    master = audioCtx.createGain();
+    master.gain.value = settings.volume;
+    master.connect(audioCtx.destination);
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+// 서버 시각 → AudioContext 시각
+function toAudioTime(serverMs) {
+  const perfTarget = serverMs - state.offset - performance.timeOrigin; // performance.now() 기준
+  const ts = audioCtx.getOutputTimestamp?.();
+  if (ts && ts.performanceTime) {
+    // 지금 스피커에서 나오는 소리의 시각 기준이라 출력 지연까지 반영된다
+    return ts.contextTime + (perfTarget - ts.performanceTime) / 1000;
+  }
+  return audioCtx.currentTime + (perfTarget - performance.now()) / 1000;
+}
+
+function tone(t, freq, dur) {
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.value = freq;
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(1, t + 0.005);
+  g.gain.setValueAtTime(1, t + dur - 0.02);
+  g.gain.linearRampToValueAtTime(0, t + dur);
+  osc.connect(g).connect(master);
+  osc.start(t);
+  osc.stop(t + dur + 0.01);
+  const node = { osc, g };
+  osc.onended = () => {
+    g.disconnect();
+    scheduled = scheduled.filter((n) => n !== node);
+  };
+  scheduled.push(node);
+}
+
+function playPattern(kind, t) {
+  if (kind === 'pre') {
+    tone(t, 880, 0.12);
+    tone(t + 0.18, 880, 0.12);
+  } else if (kind === 'tick') {
+    tone(t, 660, 0.08);
+  } else {
+    tone(t, 1320, 0.7);
+  }
+}
+
+function scheduleAudio() {
+  if (!audioCtx || state.offset == null) return;
+  for (const n of scheduled) {
+    try { n.osc.stop(); } catch { /* 이미 끝남 */ }
+    n.g.disconnect();
+  }
+  scheduled = [];
+  const now = serverNow();
+  for (const a of state.alarms) {
+    if (a.at <= now + 30 || a.at > now + AUDIO_HORIZON_MS) continue;
+    playPattern(a.kind, toAudioTime(a.at));
+  }
+}
+
+// ---------- PiP ----------
+const pip = { win: null, video: null, canvas: null };
+
+async function openPip() {
+  if (pip.win || document.pictureInPictureElement) return closePip();
+  ensureAudio();
+  if ('documentPictureInPicture' in window) {
+    const win = await documentPictureInPicture.requestWindow({ width: 340, height: 150 });
+    for (const sheet of document.styleSheets) {
+      const style = win.document.createElement('style');
+      style.textContent = [...sheet.cssRules].map((r) => r.cssText).join('\n');
+      win.document.head.appendChild(style);
+    }
+    win.document.title = '서버시간';
+    win.document.body.className = 'pip-body';
+    win.document.body.appendChild($('#pip-template').content.cloneNode(true));
+    pip.win = win;
+    const loop = () => {
+      if (pip.win !== win) return;
+      render(win.document);
+      win.requestAnimationFrame(loop);
+    };
+    loop();
+    win.addEventListener('pagehide', () => {
+      pip.win = null;
+      updateButtons();
+    });
+  } else if (document.pictureInPictureEnabled) {
+    // Document PiP가 없는 브라우저: 캔버스를 영상으로 바꿔 영상 PiP로 띄운다
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 240;
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = canvas.captureStream(60);
+    pip.canvas = canvas;
+    pip.video = video;
+    drawCanvas();
+    await video.play();
+    await video.requestPictureInPicture();
+    video.addEventListener('leavepictureinpicture', () => {
+      pip.video = pip.canvas = null;
+      updateButtons();
+    });
+  } else {
+    setStatus('이 브라우저는 PiP를 지원하지 않습니다. Chrome이나 Edge를 써 주세요.', true);
+    return;
+  }
+  updateButtons();
+}
+
+function closePip() {
+  if (pip.win) pip.win.close();
+  if (document.pictureInPictureElement) document.exitPictureInPicture();
+}
+
+function drawCanvas() {
+  const { canvas } = pip;
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#0f1115';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.textAlign = 'center';
+  const now = serverNow();
+  ctx.fillStyle = '#8b93a7';
+  ctx.font = '24px sans-serif';
+  ctx.fillText(state.host || '측정 전', 320, 40);
+  if (now != null) {
+    const c = fmtClock(now);
+    ctx.fillStyle = '#e8eaf0';
+    ctx.font = 'bold 92px Consolas, monospace';
+    ctx.fillText(c.hms + c.ms, 320, 140);
+    if (state.target) {
+      const diff = state.target - now;
+      ctx.fillStyle = diff >= 0 ? '#ffb547' : '#8b93a7';
+      ctx.font = '36px Consolas, monospace';
+      ctx.fillText(diff >= 0 ? `목표까지 ${fmtDuration(diff)}` : `+${fmtDuration(diff)}`, 320, 200);
+    }
+  }
+}
+
+// ---------- 백그라운드 타이머 (워커는 탭이 숨겨져도 덜 느려진다) ----------
+const ticker = new Worker(
+  URL.createObjectURL(
+    new Blob(['let iv;onmessage=e=>{clearInterval(iv);iv=setInterval(()=>postMessage(0),e.data)}'], {
+      type: 'text/javascript',
+    }),
+  ),
+);
+let lastAudioSchedule = 0;
+ticker.onmessage = () => {
+  checkAlarms();
+  if (pip.canvas) drawCanvas();
+  const t = perfNow();
+  // 오디오 시계와 단조시계의 미세한 차이를 보정하고, 새로 범위에 든 알림을 예약
+  if (t - lastAudioSchedule > 20000) {
+    lastAudioSchedule = t;
+    scheduleAudio();
+  }
+  if (settings.autoResync && state.offset != null && !state.syncing && t - state.syncedAt > 10 * 60 * 1000) {
+    const untilTarget = state.target ? state.target - serverNow() : Infinity;
+    if (untilTarget < 0 || untilTarget > 3 * 60 * 1000) sync({ silent: true });
+  }
+};
+ticker.postMessage(30);
+
+// ---------- UI 연결 ----------
+function updateButtons() {
+  $('#sync-btn').disabled = state.syncing;
+  $('#resync-btn').disabled = state.syncing || !settings.url;
+  $('#pip-btn').textContent = pip.win || pip.video ? 'PiP 창 닫기' : 'PiP 창 띄우기';
+  const n = $('#notify-btn');
+  if (!('Notification' in window)) n.hidden = true;
+  else if (Notification.permission === 'granted') {
+    n.textContent = 'PC 알림 켜짐';
+    n.disabled = true;
+  }
+}
+
+function initUi() {
+  const urlInput = $('#url');
+  urlInput.value = settings.url;
+  $('#target').value = settings.target;
+  $('#custom-offsets').value = settings.custom;
+  $('#volume').value = settings.volume;
+  $('#countdown-beep').checked = settings.countdownBeep;
+  $('#auto-resync').checked = settings.autoResync;
+  for (const cb of document.querySelectorAll('#offsets input[value]')) {
+    cb.checked = settings.offsets.includes(Number(cb.value));
+  }
+
+  $('#sync-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    ensureAudio(); // 사용자 클릭 안에서 오디오를 깨워 둬야 나중에 소리가 난다
+    settings.url = urlInput.value.trim();
+    save();
+    state.offset = null;
+    state.alarms = [];
+    sync();
+  });
+  $('#presets').addEventListener('click', (e) => {
+    const url = e.target.dataset?.url;
+    if (!url) return;
+    urlInput.value = url;
+    $('#sync-form').requestSubmit();
+  });
+  $('#resync-btn').addEventListener('click', () => {
+    ensureAudio();
+    sync();
+  });
+  $('#pip-btn').addEventListener('click', () => openPip().catch((e) => setStatus('PiP 실패: ' + e.message, true)));
+
+  $('#target').addEventListener('change', (e) => {
+    ensureAudio();
+    settings.target = e.target.value;
+    save();
+    rebuildAlarms();
+  });
+  $('#target-clear').addEventListener('click', () => {
+    settings.target = '';
+    $('#target').value = '';
+    save();
+    rebuildAlarms();
+  });
+  $('#offsets').addEventListener('change', () => {
+    settings.offsets = [...document.querySelectorAll('#offsets input[value]:checked')].map((c) => Number(c.value));
+    settings.countdownBeep = $('#countdown-beep').checked;
+    save();
+    rebuildAlarms();
+  });
+  $('#custom-offsets').addEventListener('change', (e) => {
+    settings.custom = e.target.value;
+    save();
+    rebuildAlarms();
+  });
+  $('#volume').addEventListener('input', (e) => {
+    settings.volume = Number(e.target.value);
+    if (master) master.gain.value = settings.volume;
+    save();
+  });
+  $('#test-sound').addEventListener('click', () => {
+    ensureAudio();
+    const t = audioCtx.currentTime + 0.05;
+    playPattern('pre', t);
+    playPattern('tick', t + 0.6);
+    playPattern('zero', t + 1.0);
+  });
+  $('#notify-btn').addEventListener('click', async () => {
+    await Notification.requestPermission();
+    updateButtons();
+  });
+  $('#auto-resync').addEventListener('change', (e) => {
+    settings.autoResync = e.target.checked;
+    save();
+  });
+
+  updateButtons();
+  renderAlarmList();
+  requestAnimationFrame(mainLoop);
+  // 저장된 사이트가 있으면 바로 측정 (소리는 첫 클릭 후부터 남)
+  if (settings.url) sync();
+}
+
+initUi();
