@@ -77,3 +77,6 @@ body.pip-body { display: flex; align-items: center; justify-content: center; hei
 .pip-host { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pip .clock { font-size: min(17vw, 64vh); margin: 0; }
 .pip .countdown { font-size: min(7vw, 22vh); min-height: 0; }
+
+.audio-warn { width: 100%; margin-top: 8px; background: #3a2a10; border-color: #ffb547; color: #ffb547; font-weight: 600; }
+.audio-warn[hidden] { display: none; }

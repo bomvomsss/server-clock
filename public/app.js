@@ -19,7 +19,15 @@ const defaults = {
   volume: 0.6,
   autoResync: true,
 };
-const settings = { ...defaults, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
+function loadSettings() {
+  // 저장된 값이 깨져 있어도 앱은 떠야 한다
+  try {
+    return { ...defaults, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
+  } catch {
+    return { ...defaults };
+  }
+}
+const settings = loadSettings();
 const save = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
 
 // ---------- 상태 ----------
@@ -28,6 +36,8 @@ const state = {
   uncertainty: null,
   host: '',
   syncedAt: 0, // perfNow 기준
+  clockGap: 0, // 측정 당시의 (Date.now() - perfNow()). 이 값이 크게 변하면 PC가 절전했다는 뜻
+  clockJumped: false, // 절전 등으로 시계가 틀어져 다시 측정이 필요한 상태
   syncing: false,
   target: null, // 목표 시각 (서버 기준 epoch ms)
   alarms: [], // { at, label, kind: 'pre'|'tick'|'zero', fired }
@@ -54,7 +64,7 @@ async function sync({ silent = false } = {}) {
   if (!url || state.syncing) return;
   state.syncing = true;
   updateButtons();
-  setStatus(silent ? '백그라운드에서 다시 측정 중…' : '측정 중… (최대 10초)');
+  if (!state.clockJumped) setStatus(silent ? '백그라운드에서 다시 측정 중…' : '측정 중… (최대 10초)');
   try {
     const res = await fetch('/api/measure?url=' + encodeURIComponent(url), { cache: 'no-store' });
     const data = await res.json();
@@ -64,6 +74,8 @@ async function sync({ silent = false } = {}) {
     state.uncertainty = data.uncertaintyMs + relay.rtt / 2;
     state.host = data.host;
     state.syncedAt = perfNow();
+    state.clockGap = Date.now() - perfNow();
+    state.clockJumped = false;
     const at = new Date(serverNow());
     setStatus(
       `오차 ±${Math.round(state.uncertainty)}ms · 샘플 ${data.samplesUsed}/${data.samplesTotal}개 · ` +
@@ -71,7 +83,11 @@ async function sync({ silent = false } = {}) {
     );
     rebuildAlarms();
   } catch (e) {
-    setStatus('측정 실패: ' + e.message, true);
+    setStatus(
+      (state.clockJumped ? 'PC가 절전에서 깨어나 시각이 틀렸을 수 있습니다. 다시 측정하세요. ' : '') +
+        '측정 실패: ' + e.message,
+      true,
+    );
   } finally {
     state.syncing = false;
     updateButtons();
@@ -152,8 +168,9 @@ function computeTarget() {
 function enabledOffsets() {
   const custom = settings.custom
     .split(/[,\s]+/)
-    .map(Number)
-    .filter((n) => Number.isFinite(n) && n > 0);
+    .filter(Boolean)
+    .map((v) => Math.round(Number(v))) // 소수는 반올림 (1.5초 전 같은 값 방지)
+    .filter((n) => Number.isFinite(n) && n > 0 && n <= 86400);
   return [...new Set([...settings.offsets, ...custom])].sort((a, b) => b - a);
 }
 
@@ -172,7 +189,11 @@ function rebuildAlarms() {
       alarms.push({ at: state.target - sec * 1000, label: offsetLabel(sec), kind: 'pre' });
     }
     if (settings.countdownBeep) {
-      for (let k = 5; k >= 1; k--) alarms.push({ at: state.target - k * 1000, label: `${k}`, kind: 'tick' });
+      const pre = new Set(enabledOffsets());
+      for (let k = 5; k >= 1; k--) {
+        if (pre.has(k)) continue; // 같은 순간의 'N초 전' 알림과 소리가 겹치지 않게
+        alarms.push({ at: state.target - k * 1000, label: `${k}`, kind: 'tick' });
+      }
     }
     alarms.push({ at: state.target, label: '목표 시각!', kind: 'zero' });
   }
@@ -251,8 +272,22 @@ function ensureAudio() {
     master = audioCtx.createGain();
     master.gain.value = settings.volume;
     master.connect(audioCtx.destination);
+    // 오디오가 실제로 켜지는 순간 알림음을 다시 예약한다
+    audioCtx.addEventListener('statechange', () => {
+      if (audioCtx.state === 'running') scheduleAudio();
+      updateAudioWarn();
+    });
   }
   if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+const audioReady = () => audioCtx?.state === 'running';
+
+// 알림이 예약돼 있는데 소리가 꺼져 있으면(새로고침 직후 등) 눈에 띄게 알려 준다
+function updateAudioWarn() {
+  const el = $('#audio-warn');
+  const hasAlarms = state.alarms.some((a) => !a.fired);
+  el.hidden = !hasAlarms || audioReady();
 }
 
 // 서버 시각 → AudioContext 시각
@@ -266,7 +301,7 @@ function toAudioTime(serverMs) {
   return audioCtx.currentTime + (perfTarget - performance.now()) / 1000;
 }
 
-function tone(t, freq, dur) {
+function tone(t, freq, dur, key) {
   const osc = audioCtx.createOscillator();
   const g = audioCtx.createGain();
   osc.type = 'sine';
@@ -278,7 +313,7 @@ function tone(t, freq, dur) {
   osc.connect(g).connect(master);
   osc.start(t);
   osc.stop(t + dur + 0.01);
-  const node = { osc, g };
+  const node = { osc, g, startAt: t, key };
   osc.onended = () => {
     g.disconnect();
     scheduled = scheduled.filter((n) => n !== node);
@@ -286,28 +321,42 @@ function tone(t, freq, dur) {
   scheduled.push(node);
 }
 
-function playPattern(kind, t) {
+function playPattern(kind, t, key) {
   if (kind === 'pre') {
-    tone(t, 880, 0.12);
-    tone(t + 0.18, 880, 0.12);
+    tone(t, 880, 0.12, key);
+    tone(t + 0.18, 880, 0.12, key);
   } else if (kind === 'tick') {
-    tone(t, 660, 0.08);
+    tone(t, 660, 0.08, key);
   } else {
-    tone(t, 1320, 0.7);
+    tone(t, 1320, 0.7, key);
   }
 }
 
+const alarmKey = (a) => `${a.kind}@${a.at}`;
+const KEEP_AHEAD_SEC = 0.25;
+
+// 예약을 새로 맞춘다. 이미 울리기 시작했거나 곧(0.25초 안에) 울릴 소리는 건드리지 않는다.
+// (예전에는 전부 지우고 다시 예약해서, 그 순간이 알림과 겹치면 소리가 끊기거나 빠졌다)
 function scheduleAudio() {
   if (!audioCtx || state.offset == null) return;
-  for (const n of scheduled) {
+  const wanted = new Set(state.alarms.map(alarmKey));
+  const keepUntil = audioCtx.currentTime + KEEP_AHEAD_SEC;
+  // 한 알림의 소리(두 번 삐 등)는 함께 남기거나 함께 지운다
+  const keepKeys = new Set(
+    scheduled.filter((n) => n.startAt <= keepUntil && wanted.has(n.key)).map((n) => n.key),
+  );
+  scheduled = scheduled.filter((n) => {
+    if (keepKeys.has(n.key)) return true;
     try { n.osc.stop(); } catch { /* 이미 끝남 */ }
     n.g.disconnect();
-  }
-  scheduled = [];
+    return false;
+  });
   const now = serverNow();
   for (const a of state.alarms) {
+    const key = alarmKey(a);
+    if (keepKeys.has(key)) continue;
     if (a.at <= now + 30 || a.at > now + AUDIO_HORIZON_MS) continue;
-    playPattern(a.kind, toAudioTime(a.at));
+    playPattern(a.kind, toAudioTime(a.at), key);
   }
 }
 
@@ -402,8 +451,25 @@ const ticker = new Worker(
   ),
 );
 let lastAudioSchedule = 0;
+const CLOCK_JUMP_MS = 1000;
+
+// PC가 절전하면 performance.now()가 멈춰(OS에 따라 다름) 서버 시각이 잠든 시간만큼 뒤처진다.
+// Date.now()와의 차이가 측정 당시보다 크게 바뀌었으면 시계가 틀어진 것으로 보고 바로 다시 잰다.
+// 목표 직전이라도 틀린 시각보다는 다시 재는 쪽이 낫다.
+function checkClockJump() {
+  if (state.offset == null || state.syncing) return;
+  const drift = Date.now() - perfNow() - state.clockGap;
+  if (Math.abs(drift) < CLOCK_JUMP_MS) return;
+  state.clockJumped = true;
+  state.clockGap = Date.now() - perfNow(); // 측정이 실패해도 같은 경고를 30ms마다 반복하지 않도록
+  setStatus(`PC 시계가 ${Math.round(Math.abs(drift) / 1000)}초 틀어졌습니다 (절전 등). 다시 측정 중…`, true);
+  sync({ silent: true });
+}
+
 ticker.onmessage = () => {
+  checkClockJump();
   checkAlarms();
+  updateAudioWarn();
   if (pip.canvas) drawCanvas();
   const t = perfNow();
   // 오디오 시계와 단조시계의 미세한 차이를 보정하고, 새로 범위에 든 알림을 예약
@@ -507,6 +573,12 @@ function initUi() {
     settings.autoResync = e.target.checked;
     save();
   });
+
+  // 브라우저 정책상 소리는 사용자가 페이지를 한 번 누른 뒤부터 난다. 아무 곳이나 눌러도 켜지게 한다
+  for (const type of ['pointerdown', 'keydown']) {
+    document.addEventListener(type, () => ensureAudio(), { capture: true });
+  }
+  $('#audio-warn').addEventListener('click', () => ensureAudio());
 
   updateButtons();
   renderAlarmList();

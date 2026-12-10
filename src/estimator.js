@@ -26,6 +26,8 @@ export class OffsetEstimator {
   }
 
   add(sample) {
+    // 시각이 숫자가 아니면(깨진 Date 헤더 등) 정렬·교집합이 망가지므로 버린다
+    if (![sample.tSend, sample.tRecv, sample.serverDateMs].every(Number.isFinite)) return;
     this.samples.push(sample);
   }
 
@@ -63,7 +65,8 @@ export class OffsetEstimator {
     }
     return {
       offsetMs: (lo + hi) / 2,
-      uncertaintyMs: (hi - lo) / 2,
+      // 구간 끝이 딱 맞닿으면 폭이 0이 되는데, "±0ms"는 사실이 아니므로 최소 1ms로 둔다
+      uncertaintyMs: Math.max((hi - lo) / 2, 1),
       samplesUsed: best,
       samplesTotal: this.samples.length,
     };
