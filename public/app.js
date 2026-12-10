@@ -81,7 +81,21 @@ async function streamMeasure(url, onProgress) {
       else if (msg.type === 'result') return msg;
       else if (msg.type === 'error') throw new Error(msg.error);
     }
-    if (done) throw new Error('측정 도중 연결이 끊겼습니다');
+    if (done) {
+      // 마지막 줄에 줄바꿈이 없거나, 진행 상황을 보내지 않는 예전 서버가 응답한 경우
+      const rest = buf.trim();
+      if (rest) {
+        let msg;
+        try {
+          msg = JSON.parse(rest);
+        } catch {
+          throw new Error('서버 응답을 읽지 못했습니다');
+        }
+        if (msg.error) throw new Error(msg.error);
+        if (msg.offsetMs != null) return msg;
+      }
+      throw new Error('측정 도중 연결이 끊겼습니다. 터미널에서 서버(npm start)가 켜져 있는지 확인하고, 껐다 다시 켜 보세요');
+    }
   }
 }
 
