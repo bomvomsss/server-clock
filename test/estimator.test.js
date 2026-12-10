@@ -40,3 +40,20 @@ test('RTT가 튀는 샘플은 버린다', () => {
   est.add(makeSample(6000, 9000, 7000)); // RTT 3000ms
   assert.equal(est.estimate().samplesUsed, 3);
 });
+
+test('깨진 Date 헤더(NaN) 샘플은 버린다', () => {
+  const est = new OffsetEstimator();
+  est.add(makeSample(0, 40, NaN));
+  est.add(makeSample(2000, 2040, 3000));
+  assert.equal(est.samples.length, 1);
+  assert.ok(Number.isFinite(est.estimate().offsetMs));
+});
+
+test('오차는 0ms로 표시되지 않는다', () => {
+  const est = new OffsetEstimator();
+  // 두 구간이 한 점(2000)에서만 맞닿는 경우
+  est.add(makeSample(0, 10, 1000)); // [990, 2000]
+  est.add(makeSample(990, 1000, 3000)); // [2000, 3010]
+  assert.equal(est.estimate().samplesUsed, 2);
+  assert.ok(est.estimate().uncertaintyMs >= 1);
+});

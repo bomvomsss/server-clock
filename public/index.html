@@ -65,12 +65,13 @@
         <button id="test-sound" type="button">소리 테스트</button>
         <button id="notify-btn" type="button">PC 알림 허용</button>
       </div>
+      <button id="audio-warn" type="button" class="audio-warn" hidden>소리가 꺼져 있어요. 여기를 눌러 알림음을 켜 주세요</button>
       <ul class="alarm-list" id="alarm-list"></ul>
       <label class="check"><input type="checkbox" id="auto-resync">10분마다 자동으로 다시 측정 (목표 3분 전부터는 쉼)</label>
     </section>
 
     <footer class="foot">
-      정확도는 네트워크 상태에 따라 보통 ±10~50ms입니다. PC가 절전 모드에서 깨어났다면 다시 측정하세요.
+      정확도는 네트워크 상태에 따라 보통 ±10~50ms입니다. PC가 절전 모드에서 깨어나면 자동으로 다시 측정합니다.
       PiP 창은 Chrome·Edge에서 가장 잘 동작합니다.
     </footer>
   </main>

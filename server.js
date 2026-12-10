@@ -9,22 +9,43 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import dns from 'node:dns';
+import { isIP } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OffsetEstimator, makeSample } from './src/estimator.js';
+import { isPrivateAddress, isAllowedHostHeader, isAllowedFetchSite } from './src/netguard.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
+// 1로 두면 내부망(사설 IP) 주소도 측정할 수 있다. 기본은 차단.
+const ALLOW_PRIVATE = process.env.ALLOW_PRIVATE === '1';
+const MAX_CONCURRENT_MEASURES = 2;
+const MAX_BODY_BYTES = 1024 * 1024; // GET 응답 본문은 이 이상 읽지 않는다
 const PUBLIC_DIR = fileURLToPath(new URL('./public/', import.meta.url));
 
 // 고해상도 로컬 시각 (epoch ms, 소수점 포함)
 const nowMs = () => performance.timeOrigin + performance.now();
 
+const privateError = () =>
+  Object.assign(new Error('내부망(사설) 주소는 측정할 수 없습니다'), { code: 'EPRIVATE' });
+
+// DNS로 실제 IP를 확인한 뒤 내부망 주소면 연결하지 않는다.
+// (주소 문자열만 보면 내부망을 가리키는 도메인으로 우회할 수 있음)
+function guardedLookup(hostname, options, callback) {
+  dns.lookup(hostname, options, (err, address, family) => {
+    if (err) return callback(err);
+    const list = Array.isArray(address) ? address : [{ address, family }];
+    if (!ALLOW_PRIVATE && list.some((a) => isPrivateAddress(a.address))) return callback(privateError());
+    callback(null, address, family);
+  });
+}
+
 // 연결(TLS)을 유지해야 두 번째 요청부터 RTT가 짧고 일정해진다
 const agents = {
-  'http:': new http.Agent({ keepAlive: true, maxSockets: 1 }),
-  'https:': new https.Agent({ keepAlive: true, maxSockets: 1 }),
+  'http:': new http.Agent({ keepAlive: true, maxSockets: 1, lookup: guardedLookup }),
+  'https:': new https.Agent({ keepAlive: true, maxSockets: 1, lookup: guardedLookup }),
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
@@ -44,24 +65,53 @@ function probe(url, method) {
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
           'Cache-Control': 'no-cache',
           Accept: '*/*',
+          // GET일 때 본문을 1바이트만 달라고 부탁한다 (무시하는 서버도 있음)
+          ...(method === 'GET' ? { Range: 'bytes=0-0' } : {}),
         },
       },
       (res) => {
         const tRecv = nowMs();
-        res.resume(); // 본문은 버린다 (연결 재사용을 위해 끝까지 읽음)
+        clearTimeout(total);
+        // 본문은 버린다. 연결 재사용을 위해 끝까지 읽되, 너무 크면 연결을 끊는다
+        // (다음 요청이 이 연결을 오래 기다리지 않도록)
+        let bytes = 0;
+        res.on('data', (chunk) => {
+          bytes += chunk.length;
+          if (bytes > MAX_BODY_BYTES) res.destroy();
+        });
+        res.on('error', () => {});
         const date = res.headers.date;
         resolve({ tSend, tRecv, status: res.statusCode, date });
       },
     );
     let tSend = 0;
-    req.on('socket', () => {
-      // 이미 연결된 소켓이면 바로, 새 소켓이면 연결 완료 후 시각을 잰다
-      tSend = nowMs();
+    req.on('socket', (socket) => {
+      // 'socket' 이벤트는 연결 전에도 온다. 새 연결이면 TCP/TLS 연결이 끝나 요청이
+      // 실제로 나가는 순간을 tSend로 잡아야 RTT에 핸드셰이크 시간이 섞이지 않는다.
+      if (socket.connecting) {
+        socket.once(url.protocol === 'https:' ? 'secureConnect' : 'connect', () => {
+          tSend = nowMs();
+        });
+      } else {
+        tSend = nowMs();
+      }
     });
+    // timeout 옵션은 "데이터가 오가지 않는 시간" 기준이라, 응답 헤더까지 걸리는 전체 시간도 따로 제한한다
+    const total = setTimeout(() => req.destroy(new Error('대상 서버 응답 시간 초과')), 8000);
     req.on('timeout', () => req.destroy(new Error('대상 서버 응답 시간 초과')));
-    req.on('error', reject);
+    req.on('error', (e) => {
+      clearTimeout(total);
+      reject(e);
+    });
     req.end();
   });
+}
+
+// Date 헤더를 epoch ms로. 형식이 깨져 있으면 null
+function parseDate(p) {
+  if (!p.date) return null;
+  const ms = Date.parse(p.date);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 async function measure(url, { maxSamples = 12, maxDurationMs = 9000, targetUncertaintyMs = 8 } = {}) {
@@ -72,20 +122,27 @@ async function measure(url, { maxSamples = 12, maxDurationMs = 9000, targetUncer
     method = 'GET';
     first = await probe(url, method);
   }
-  if (!first.date) throw new Error('대상 서버가 Date 헤더를 보내지 않습니다');
+  if (parseDate(first) == null) throw new Error('대상 서버가 Date 헤더를 보내지 않습니다');
 
   const est = new OffsetEstimator();
   const started = nowMs();
-  for (let i = 0; i < 2; i++) {
-    const p = await probe(url, method);
-    if (p.date) est.add(makeSample(p.tSend, p.tRecv, Date.parse(p.date)));
-  }
+  let failures = 0;
+  // 요청 하나가 실패해도 측정 전체를 포기하지 않는다 (3번 넘게 실패하면 중단)
+  const take = async () => {
+    try {
+      const p = await probe(url, method);
+      const d = parseDate(p);
+      if (d != null) est.add(makeSample(p.tSend, p.tRecv, d));
+    } catch (e) {
+      if (e.code === 'EPRIVATE' || ++failures > 3) throw e;
+    }
+  };
+  for (let i = 0; i < 2; i++) await take();
   while (est.samples.length < maxSamples && nowMs() - started < maxDurationMs) {
     const e = est.estimate();
     if (e && e.uncertaintyMs <= targetUncertaintyMs && est.samples.length >= 5) break;
     await sleep(est.nextProbeTime(nowMs()) - nowMs());
-    const p = await probe(url, method);
-    if (p.date) est.add(makeSample(p.tSend, p.tRecv, Date.parse(p.date)));
+    await take();
   }
   const result = est.estimate();
   if (!result) throw new Error('유효한 샘플을 얻지 못했습니다');
@@ -100,6 +157,9 @@ function parseTarget(raw) {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new Error('http 또는 https 주소만 쓸 수 있습니다');
   }
+  // IP 주소를 직접 쓰면 DNS 조회를 건너뛰므로 여기서 따로 검사한다
+  const bare = url.hostname.replace(/^\[|\]$/g, '');
+  if (!ALLOW_PRIVATE && isIP(bare) && isPrivateAddress(bare)) throw privateError();
   return url;
 }
 
@@ -118,8 +178,15 @@ const MIME = {
 };
 
 async function serveStatic(req, res, pathname) {
-  const rel = normalize(decodeURIComponent(pathname === '/' ? '/index.html' : pathname)).replace(/^([/\\])+/, '');
-  if (rel.startsWith('..')) return sendJson(res, 403, { error: 'forbidden' });
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname === '/' ? '/index.html' : pathname);
+  } catch {
+    // %E0 같은 깨진 주소: 예전에는 여기서 서버 전체가 꺼졌다
+    return sendJson(res, 400, { error: 'bad request' });
+  }
+  const rel = normalize(decoded).replace(/^([/\\])+/, '');
+  if (rel.startsWith('..') || rel.includes('\0')) return sendJson(res, 403, { error: 'forbidden' });
   try {
     const data = await readFile(join(PUBLIC_DIR, rel));
     res.writeHead(200, { 'Content-Type': MIME[extname(rel)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
@@ -129,8 +196,17 @@ async function serveStatic(req, res, pathname) {
   }
 }
 
-const server = http.createServer(async (req, res) => {
+let activeMeasures = 0;
+
+async function handle(req, res) {
+  if (!isAllowedHostHeader(req.headers.host)) {
+    return sendJson(res, 403, { error: 'localhost 주소로 접속해 주세요' });
+  }
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
+
+  if (pathname.startsWith('/api/') && !isAllowedFetchSite(req.headers['sec-fetch-site'])) {
+    return sendJson(res, 403, { error: 'forbidden' });
+  }
 
   // 브라우저 ↔ 중계서버 시차 측정용: 이 서버의 현재 시각(ms, 소수점)
   if (pathname === '/api/now') {
@@ -145,18 +221,41 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       return sendJson(res, 400, { error: e.message });
     }
+    if (activeMeasures >= MAX_CONCURRENT_MEASURES) {
+      return sendJson(res, 429, { error: '이미 측정 중입니다. 잠시 후 다시 시도하세요' });
+    }
+    activeMeasures++;
     try {
       const r = await measure(url);
       return sendJson(res, 200, { host: url.host, url: url.href, ...r, measuredAt: nowMs() });
     } catch (e) {
-      return sendJson(res, 502, { error: e.message || String(e), host: url.host });
+      return sendJson(res, e.code === 'EPRIVATE' ? 400 : 502, { error: e.message || String(e), host: url.host });
+    } finally {
+      activeMeasures--;
     }
   }
 
   if (req.method === 'GET') return serveStatic(req, res, pathname);
   sendJson(res, 405, { error: 'method not allowed' });
+}
+
+const server = http.createServer(async (req, res) => {
+  // 어떤 요청에서 예상 못 한 에러가 나도 서버는 계속 살아 있어야 한다
+  try {
+    await handle(req, res);
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) sendJson(res, 500, { error: 'internal error' });
+    else res.destroy();
+  }
 });
 
 server.listen(PORT, HOST, () => {
   console.log(`서버시간 측정기 실행 중: http://localhost:${PORT}`);
+  if (!['127.0.0.1', 'localhost', '::1'].includes(HOST)) {
+    console.warn(
+      `주의: HOST=${HOST} 로 실행해 같은 네트워크의 다른 기기도 접속할 수 있습니다.\n` +
+        '      localhost가 아닌 주소로 접속하면 PiP 창과 PC 알림이 동작하지 않습니다.',
+    );
+  }
 });
