@@ -1,0 +1,14 @@
+{
+  "name": "server-clock",
+  "version": "0.1.0",
+  "description": "서버시간을 밀리초 단위로 측정하고 PiP 창과 알림으로 보여주는 PC 웹 앱",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

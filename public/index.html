@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>서버시간 측정기</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="wrap">
+    <header class="top">
+      <h1>서버시간 측정기</h1>
+      <p class="sub">사이트의 서버 시계를 밀리초 단위로 측정합니다</p>
+    </header>
+
+    <section class="card">
+      <form id="sync-form" class="row">
+        <input id="url" type="text" placeholder="예: tickets.interpark.com" autocomplete="off" spellcheck="false" required>
+        <button id="sync-btn" type="submit" class="primary">측정</button>
+      </form>
+      <div class="presets" id="presets">
+        <button type="button" data-url="tickets.interpark.com">인터파크 티켓</button>
+        <button type="button" data-url="ticket.yes24.com">예스24 티켓</button>
+        <button type="button" data-url="ticket.melon.com">멜론티켓</button>
+        <button type="button" data-url="www.ticketlink.co.kr">티켓링크</button>
+        <button type="button" data-url="www.naver.com">네이버</button>
+      </div>
+    </section>
+
+    <section class="card display">
+      <div class="host" data-host>측정할 사이트를 입력하세요</div>
+      <div class="clock"><span data-hms>--:--:--</span><span class="ms" data-ms>.---</span></div>
+      <div class="countdown" data-countdown></div>
+      <div class="status" id="status"></div>
+      <div class="row center">
+        <button id="pip-btn" type="button" class="primary">PiP 창 띄우기</button>
+        <button id="resync-btn" type="button">다시 측정</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>알림</h2>
+      <div class="row">
+        <label class="field">목표 시각 (서버 기준)
+          <input id="target" type="time" step="1">
+        </label>
+        <button id="target-clear" type="button">지우기</button>
+      </div>
+      <div class="offsets" id="offsets">
+        <label><input type="checkbox" value="600">10분 전</label>
+        <label><input type="checkbox" value="300">5분 전</label>
+        <label><input type="checkbox" value="180">3분 전</label>
+        <label><input type="checkbox" value="60">1분 전</label>
+        <label><input type="checkbox" value="30">30초 전</label>
+        <label><input type="checkbox" value="10">10초 전</label>
+        <label><input type="checkbox" id="countdown-beep">마지막 5초 매초 삐</label>
+      </div>
+      <label class="field">직접 입력 (초, 쉼표로 구분)
+        <input id="custom-offsets" type="text" placeholder="예: 120, 45, 3">
+      </label>
+      <div class="row">
+        <label class="field grow">소리 크기
+          <input id="volume" type="range" min="0" max="1" step="0.05">
+        </label>
+        <button id="test-sound" type="button">소리 테스트</button>
+        <button id="notify-btn" type="button">PC 알림 허용</button>
+      </div>
+      <ul class="alarm-list" id="alarm-list"></ul>
+      <label class="check"><input type="checkbox" id="auto-resync">10분마다 자동으로 다시 측정 (목표 3분 전부터는 쉼)</label>
+    </section>
+
+    <footer class="foot">
+      정확도는 네트워크 상태에 따라 보통 ±10~50ms입니다. PC가 절전 모드에서 깨어났다면 다시 측정하세요.
+      PiP 창은 Chrome·Edge에서 가장 잘 동작합니다.
+    </footer>
+  </main>
+
+  <template id="pip-template">
+    <div class="pip">
+      <div class="pip-host" data-host></div>
+      <div class="clock"><span data-hms>--:--:--</span><span class="ms" data-ms>.---</span></div>
+      <div class="countdown" data-countdown></div>
+    </div>
+  </template>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
