@@ -39,6 +39,8 @@ const state = {
   clockGap: 0, // 측정 당시의 (Date.now() - perfNow()). 이 값이 크게 변하면 PC가 절전했다는 뜻
   clockJumped: false, // 절전 등으로 시계가 틀어져 다시 측정이 필요한 상태
   syncing: false,
+  progress: null, // 측정 중 진행 상황 (서버가 보내준 것)
+  provisional: null, // 측정 중 임시 오프셋 (첫 측정 때 시계를 미리 보여주기 위함)
   target: null, // 목표 시각 (서버 기준 epoch ms)
   alarms: [], // { at, label, kind: 'pre'|'tick'|'zero', fired }
 };
@@ -59,17 +61,47 @@ async function measureRelayOffset() {
   return best;
 }
 
+// 측정 API를 스트림으로 읽어 진행 상황을 onProgress로 넘기고 최종 결과를 돌려준다
+async function streamMeasure(url, onProgress) {
+  const res = await fetch('/api/measure?stream=1&url=' + encodeURIComponent(url), { cache: 'no-store' });
+  if (!res.ok || !res.body) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (value) buf += value;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const msg = JSON.parse(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
+      if (msg.type === 'progress') onProgress(msg);
+      else if (msg.type === 'result') return msg;
+      else if (msg.type === 'error') throw new Error(msg.error);
+    }
+    if (done) throw new Error('측정 도중 연결이 끊겼습니다');
+  }
+}
+
 async function sync({ silent = false } = {}) {
   const url = settings.url.trim();
   if (!url || state.syncing) return;
   state.syncing = true;
+  state.progress = { phase: 'connect', samples: 0, maxSamples: 12, progress: 0 };
+  state.provisional = null;
   updateButtons();
-  if (!state.clockJumped) setStatus(silent ? '백그라운드에서 다시 측정 중…' : '측정 중… (최대 10초)');
+  renderProgress();
+  if (!state.clockJumped) setStatus(silent ? '백그라운드에서 다시 측정 중…' : '');
   try {
-    const res = await fetch('/api/measure?url=' + encodeURIComponent(url), { cache: 'no-store' });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    // 내 PC 안의 중계 서버와의 시차는 금방 잰다 (임시 시계를 보여주려고 먼저 잰다)
     const relay = await measureRelayOffset();
+    const data = await streamMeasure(url, (p) => {
+      state.progress = p;
+      if (p.offsetMs != null) state.provisional = relay.offset + p.offsetMs;
+      renderProgress();
+    });
     state.offset = relay.offset + data.offsetMs;
     state.uncertainty = data.uncertaintyMs + relay.rtt / 2;
     state.host = data.host;
@@ -90,8 +122,28 @@ async function sync({ silent = false } = {}) {
     );
   } finally {
     state.syncing = false;
+    state.progress = null;
+    state.provisional = null;
     updateButtons();
+    renderProgress();
   }
+}
+
+// 측정 진행 바와 안내 문구
+function progressText(p) {
+  if (!p) return '';
+  if (p.phase === 'connect') return '사이트에 연결하는 중…';
+  const unc = p.uncertaintyMs != null ? ` · 현재 오차 ±${Math.round(p.uncertaintyMs)}ms` : '';
+  return `서버 시각 맞추는 중 · 샘플 ${p.samples}/${p.maxSamples}${unc}`;
+}
+
+function renderProgress() {
+  const box = $('#progress');
+  const p = state.progress;
+  box.hidden = !p;
+  if (!p) return;
+  $('#progress-bar').style.width = `${Math.round((p.progress || 0) * 100)}%`;
+  $('#progress-text').textContent = progressText(p);
 }
 
 function setStatus(text, isError = false) {
@@ -126,7 +178,10 @@ function pcDiffText(now) {
 
 // 메인 화면과 PiP 창이 같은 data-* 속성을 쓰므로 문서만 바꿔 그린다
 function render(doc) {
-  const now = serverNow();
+  // 첫 측정 중에는 지금까지의 샘플로 계산한 임시 시각을 흐리게 보여준다
+  const provisional = state.offset == null && state.provisional != null;
+  const now = provisional ? perfNow() + state.provisional : serverNow();
+  $('.clock', doc).classList.toggle('provisional', provisional || (state.offset == null && state.syncing));
   const hostEl = $('[data-host]', doc);
   const hmsEl = $('[data-hms]', doc);
   const msEl = $('[data-ms]', doc);
@@ -138,6 +193,11 @@ function render(doc) {
   const c = fmtClock(now);
   hmsEl.textContent = c.hms;
   msEl.textContent = c.ms;
+  if (provisional) {
+    hostEl.textContent = doc === document ? '측정 중 · 임시 시각 (점점 정확해집니다)' : '측정 중…';
+    cdEl.textContent = '';
+    return;
+  }
   hostEl.textContent = doc === document ? `${state.host} 서버 시각 · ${pcDiffText(now)}` : state.host;
   if (state.target) {
     const diff = state.target - now;
@@ -487,6 +547,8 @@ ticker.postMessage(30);
 // ---------- UI 연결 ----------
 function updateButtons() {
   $('#sync-btn').disabled = state.syncing;
+  $('#sync-btn').classList.toggle('busy', state.syncing);
+  $('#sync-btn').textContent = state.syncing ? '측정 중' : '측정';
   $('#resync-btn').disabled = state.syncing || !settings.url;
   $('#pip-btn').textContent = pip.win || pip.video ? 'PiP 창 닫기' : 'PiP 창 띄우기';
   const n = $('#notify-btn');
