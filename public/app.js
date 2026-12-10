@@ -18,6 +18,7 @@ const defaults = {
   custom: '',
   volume: 0.6,
   autoResync: true,
+  hour12: false, // true면 12시간 형식 (오전/오후)
 };
 function loadSettings() {
   // 저장된 값이 깨져 있어도 앱은 떠야 한다
@@ -81,7 +82,21 @@ async function streamMeasure(url, onProgress) {
       else if (msg.type === 'result') return msg;
       else if (msg.type === 'error') throw new Error(msg.error);
     }
-    if (done) throw new Error('측정 도중 연결이 끊겼습니다');
+    if (done) {
+      // 마지막 줄에 줄바꿈이 없거나, 진행 상황을 보내지 않는 예전 서버가 응답한 경우
+      const rest = buf.trim();
+      if (rest) {
+        let msg;
+        try {
+          msg = JSON.parse(rest);
+        } catch {
+          throw new Error('서버 응답을 읽지 못했습니다');
+        }
+        if (msg.error) throw new Error(msg.error);
+        if (msg.offsetMs != null) return msg;
+      }
+      throw new Error('측정 도중 연결이 끊겼습니다. 터미널에서 서버(npm start)가 켜져 있는지 확인하고, 껐다 다시 켜 보세요');
+    }
   }
 }
 
@@ -111,7 +126,7 @@ async function sync({ silent = false } = {}) {
     const at = new Date(serverNow());
     setStatus(
       `오차 ±${Math.round(state.uncertainty)}ms · 샘플 ${data.samplesUsed}/${data.samplesTotal}개 · ` +
-        `왕복 ${Math.round(data.medianRttMs)}ms · ${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())} 측정`,
+        `왕복 ${Math.round(data.medianRttMs)}ms · ${fmtClock(at.getTime()).text} 측정`,
     );
     rebuildAlarms();
   } catch (e) {
@@ -153,11 +168,18 @@ function setStatus(text, isError = false) {
 }
 
 // ---------- 표시 ----------
+// 설정(settings.hour12)에 따라 24시간 또는 12시간(오전/오후) 형식으로 만든다
 function fmtClock(ms) {
   const d = new Date(ms);
+  const h24 = d.getHours();
+  const ampm = settings.hour12 ? (h24 < 12 ? '오전' : '오후') : '';
+  const h = settings.hour12 ? h24 % 12 || 12 : h24;
+  const hms = `${pad(h)}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   return {
-    hms: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
+    ampm,
+    hms,
     ms: '.' + pad(d.getMilliseconds(), 3),
+    text: ampm ? `${ampm} ${hms}` : hms,
   };
 }
 
@@ -184,6 +206,7 @@ function render(doc) {
   $('.clock', doc).classList.toggle('provisional', provisional || (state.offset == null && state.syncing));
   const hostEl = $('[data-host]', doc);
   const hmsEl = $('[data-hms]', doc);
+  const ampmEl = $('[data-ampm]', doc);
   const msEl = $('[data-ms]', doc);
   const cdEl = $('[data-countdown]', doc);
   if (now == null) {
@@ -193,6 +216,7 @@ function render(doc) {
   const c = fmtClock(now);
   hmsEl.textContent = c.hms;
   msEl.textContent = c.ms;
+  ampmEl.textContent = c.ampm;
   if (provisional) {
     hostEl.textContent = doc === document ? '측정 중 · 임시 시각 (점점 정확해집니다)' : '측정 중…';
     cdEl.textContent = '';
@@ -272,7 +296,7 @@ function renderAlarmList() {
     const li = document.createElement('li');
     li.className = a.fired ? 'done' : '';
     const c = fmtClock(a.at);
-    li.innerHTML = `<span></span><span>${c.hms}</span>`;
+    li.innerHTML = `<span></span><span>${c.text}</span>`;
     li.firstChild.textContent = a.label;
     ul.appendChild(li);
   }
@@ -312,7 +336,7 @@ function notify(alarm) {
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
   const t = fmtClock(state.target);
   new Notification(alarm.kind === 'zero' ? '목표 시각입니다' : `목표 ${alarm.label}`, {
-    body: `${state.host} 서버 기준 ${t.hms}`,
+    body: `${state.host} 서버 기준 ${t.text}`,
     silent: true, // 소리는 앱이 직접 정확한 시각에 낸다
     tag: 'server-clock',
     renotify: true,
@@ -491,8 +515,8 @@ function drawCanvas() {
   if (now != null) {
     const c = fmtClock(now);
     ctx.fillStyle = '#e8eaf0';
-    ctx.font = 'bold 92px Consolas, monospace';
-    ctx.fillText(c.hms + c.ms, 320, 140);
+    ctx.font = `bold ${c.ampm ? 76 : 92}px Consolas, monospace`;
+    ctx.fillText((c.ampm ? c.ampm + ' ' : '') + c.hms + c.ms, 320, 140);
     if (state.target) {
       const diff = state.target - now;
       ctx.fillStyle = diff >= 0 ? '#ffb547' : '#8b93a7';
@@ -550,6 +574,8 @@ function updateButtons() {
   $('#sync-btn').classList.toggle('busy', state.syncing);
   $('#sync-btn').textContent = state.syncing ? '측정 중' : '측정';
   $('#resync-btn').disabled = state.syncing || !settings.url;
+  // 누르면 바뀔 형식을 보여준다
+  $('#hour-btn').textContent = settings.hour12 ? '24시간으로 보기' : '12시간으로 보기';
   $('#pip-btn').textContent = pip.win || pip.video ? 'PiP 창 닫기' : 'PiP 창 띄우기';
   const n = $('#notify-btn');
   if (!('Notification' in window)) n.hidden = true;
@@ -585,6 +611,12 @@ function initUi() {
     if (!url) return;
     urlInput.value = url;
     $('#sync-form').requestSubmit();
+  });
+  $('#hour-btn').addEventListener('click', () => {
+    settings.hour12 = !settings.hour12;
+    save();
+    updateButtons();
+    renderAlarmList();
   });
   $('#resync-btn').addEventListener('click', () => {
     ensureAudio();

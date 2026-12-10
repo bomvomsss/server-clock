@@ -102,3 +102,7 @@ button.busy::before {
   border: 2px solid rgba(255,255,255,.4); border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* 12시간 형식의 오전/오후 */
+.clock .ampm { font-size: .32em; color: var(--muted); margin-right: .25em; vertical-align: .9em; letter-spacing: 0; }
+.clock .ampm:empty { display: none; }
