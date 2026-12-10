@@ -1,0 +1,23 @@
+name: server_clock
+description: 티켓팅 서버 시간을 밀리초 단위로 측정하고 PiP로 띄워두는 앱
+publish_to: none
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  floating: ^6.0.0                     # Android PiP
+  flutter_local_notifications: ^19.0.0 # 예약 알림 (버전은 생성 시 최신으로 맞출 것)
+  timezone: ^0.10.0
+  vibration: ^3.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
