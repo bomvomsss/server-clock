@@ -270,6 +270,8 @@ async function handle(req, res) {
     }
   }
 
+  // 브라우저가 자동으로 찾는 /favicon.ico 요청에도 아이콘을 준다 (404 콘솔 에러 방지)
+  if (pathname === '/favicon.ico') return serveStatic(req, res, '/favicon.svg');
   if (req.method === 'GET') return serveStatic(req, res, pathname);
   sendJson(res, 405, { error: 'method not allowed' });
 }
