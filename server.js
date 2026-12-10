@@ -114,8 +114,13 @@ function parseDate(p) {
   return Number.isFinite(ms) ? ms : null;
 }
 
-async function measure(url, { maxSamples = 12, maxDurationMs = 9000, targetUncertaintyMs = 8 } = {}) {
+// onProgress: 측정 중간 상태를 알려준다 (화면에 진행 상황을 보여주기 위함)
+async function measure(
+  url,
+  { maxSamples = 12, maxDurationMs = 9000, targetUncertaintyMs = 8, onProgress = () => {} } = {},
+) {
   let method = 'HEAD';
+  onProgress({ phase: 'connect', samples: 0, maxSamples, progress: 0 });
   // 첫 요청은 연결 수립용 (TLS 핸드셰이크 때문에 RTT가 길어 샘플로 쓰지 않음)
   let first = await probe(url, method);
   if (!first.date || first.status === 405 || first.status === 501) {
@@ -127,6 +132,19 @@ async function measure(url, { maxSamples = 12, maxDurationMs = 9000, targetUncer
   const est = new OffsetEstimator();
   const started = nowMs();
   let failures = 0;
+  const report = () => {
+    const e = est.estimate();
+    const byCount = est.samples.length / maxSamples;
+    const byTime = (nowMs() - started) / maxDurationMs;
+    onProgress({
+      phase: 'sample',
+      samples: est.samples.length,
+      maxSamples,
+      progress: Math.min(0.99, Math.max(byCount, byTime)),
+      offsetMs: e?.offsetMs ?? null,
+      uncertaintyMs: e?.uncertaintyMs ?? null,
+    });
+  };
   // 요청 하나가 실패해도 측정 전체를 포기하지 않는다 (3번 넘게 실패하면 중단)
   const take = async () => {
     try {
@@ -136,7 +154,9 @@ async function measure(url, { maxSamples = 12, maxDurationMs = 9000, targetUncer
     } catch (e) {
       if (e.code === 'EPRIVATE' || ++failures > 3) throw e;
     }
+    report();
   };
+  report();
   for (let i = 0; i < 2; i++) await take();
   while (est.samples.length < maxSamples && nowMs() - started < maxDurationMs) {
     const e = est.estimate();
@@ -225,11 +245,26 @@ async function handle(req, res) {
       return sendJson(res, 429, { error: '이미 측정 중입니다. 잠시 후 다시 시도하세요' });
     }
     activeMeasures++;
+    // stream=1: 한 줄에 JSON 하나씩(NDJSON) 진행 상황을 보내고 마지막 줄에 결과를 보낸다
+    const stream = searchParams.get('stream') === '1';
+    if (stream) {
+      res.writeHead(200, {
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.flushHeaders();
+    }
+    const line = (obj) => res.write(JSON.stringify(obj) + '\n');
     try {
-      const r = await measure(url);
-      return sendJson(res, 200, { host: url.host, url: url.href, ...r, measuredAt: nowMs() });
+      const r = await measure(url, stream ? { onProgress: (p) => line({ type: 'progress', ...p }) } : {});
+      const body = { host: url.host, url: url.href, ...r, measuredAt: nowMs() };
+      if (stream) return res.end(JSON.stringify({ type: 'result', ...body }) + '\n');
+      return sendJson(res, 200, body);
     } catch (e) {
-      return sendJson(res, e.code === 'EPRIVATE' ? 400 : 502, { error: e.message || String(e), host: url.host });
+      const msg = e.message || String(e);
+      if (stream) return res.end(JSON.stringify({ type: 'error', error: msg, host: url.host }) + '\n');
+      return sendJson(res, e.code === 'EPRIVATE' ? 400 : 502, { error: msg, host: url.host });
     } finally {
       activeMeasures--;
     }

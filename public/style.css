@@ -80,3 +80,25 @@ body.pip-body { display: flex; align-items: center; justify-content: center; hei
 
 .audio-warn { width: 100%; margin-top: 8px; background: #3a2a10; border-color: #ffb547; color: #ffb547; font-weight: 600; }
 .audio-warn[hidden] { display: none; }
+
+/* 측정 진행 표시 */
+.progress { margin: 10px auto 2px; max-width: 420px; }
+.progress-track { height: 6px; background: #0f1218; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+.progress-bar {
+  height: 100%; width: 0; border-radius: 999px; transition: width .4s ease;
+  background: repeating-linear-gradient(-45deg, var(--accent) 0 10px, #6fa3ff 10px 20px);
+  background-size: 28px 28px; animation: stripes .8s linear infinite;
+}
+@keyframes stripes { to { background-position: 28px 0; } }
+.progress-text { margin-top: 6px; font-size: 13px; color: var(--text); }
+
+/* 측정 중 임시 시계: 흐리게 + 숨쉬듯 깜빡임 */
+.clock.provisional { opacity: .45; animation: breathe 1.4s ease-in-out infinite; }
+@keyframes breathe { 50% { opacity: .25; } }
+
+/* 측정 버튼 스피너 */
+button.busy::before {
+  content: ''; display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px;
+  border: 2px solid rgba(255,255,255,.4); border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
